@@ -83,6 +83,10 @@
 
 NanoGoal-RL is a goal-conditioned reinforcement learning project where a simulated 2D nanorobot that I named **Billy** learns to autonomously reach multiple target positions in a continuous environment while avoiding obstacles. The project focuses on decision-making, trajectory optimization, and control using modern reinforcement learning methods.
 
+> **Where things stand.** `main` shows the best results obtained so far, those of **v3**: the models in `models/`, the plots and GIFs in `plots/`, `public/`, `results/` and `videos/`, and the TensorBoard logs in `logs/v3/`. **v4** (a wall-touch penalty) did not improve on them: its models and artifacts are kept next to the v3 ones, in `models/v4/`, `plots/v4/`, `public/v4/`, `results/v4/`, `videos/v4/` and `logs/v4/`, and discussed in "v4: the wall-touch penalty".
+>
+> The *code* on this branch is v4's (wall-touch penalty `-0.4`, per-pool expansion rates, resumable checkpoints, fast LSTM update). The v3 models were trained without the penalty, so evaluating them here gives the same success rates but returns that include it; retraining v3 exactly means checking out the `v3` branch.
+
 ## Motivation
 
 Controlling robots at very small scales is challenging due to limited sensing, noisy dynamics, and constrained actuation. NanoGoal-RL explores how goal-conditioned reinforcement learning can be used to learn flexible control policies that generalize across many objectives, which is a key requirement for future nano-robotic systems.
@@ -113,7 +117,7 @@ Key ideas explored:
 - Reward:
   - Negative changes in the velocity and orientation to prevent the agent from spining too much and encourage it to keep a more direct trajectory
   - Touching the white or red cells generated at random places and moving in the blood like liquid gives a penalty (greater penalty for white cells)
-  - Touching a wall (any step where the agent's move is blocked by a wall or forced to slide along it) gives a small penalty, so that hugging walls never pays, even when it still makes progress toward the goal
+  - (v4 and later, not in v3) Touching a wall (any step where the agent's move is blocked by a wall or forced to slide along it) gives a small penalty, so that hugging walls never pays, even when it still makes progress toward the goal
   - Positive reward when the agent reduces the distance between it and the goal
   - Extra bonus (proportional to the gain) each time the agent gets closer to the goal than it has ever been during the episode
   - Small penalty at every step to push the agent to keep moving, larger when it didn't get closer to the goal during that step
@@ -191,9 +195,36 @@ Even with all of this, v2's final model showed a real limitation on hard difficu
 
 The results were a clear step forward. On medium, the agent already had a high success rate after only ~29M timesteps (out of a 200M budget) with the seed pool fully covered, so I stopped there. On hard, where `PPO` had plateaued around 0.5–0.6, the recurrent agent now makes large turns around walls, turning its back on the target for a long stretch before being pulled back in: memory (plus the longer lidar) was enough to escape the local reward trap. I stopped the hard run at 151.3M timesteps (out of 400M, ~26 days on the VM) once the success rate stopped rising. The best checkpoint reached about 69 % success on hard seeds, with no more out-of-bounds episodes, and the hard model also secures 95 %+ on easy and medium seeds.
 
-What is left is a different kind of failure. Every remaining failure on hard is a timeout: the agent finds a good route around the walls but stays too close to them and ends up stuck against one a short distance from the target (seed 1296 is a clear example). A quick measurement on 120 hard episodes with the final v3 hard model shows how lopsided it is: successful episodes spend about 5 steps in contact with a wall on average (~1 % of their steps), failed ones about 470 of ~790. And nothing in the reward discourages it — only collisions with blood cells were penalized, never walls. **That's the problem v4 is trying to solve.**
+What is left is a different kind of failure. Every remaining failure on hard is a timeout: the agent finds a good route around the walls but stays too close to them and ends up stuck against one a short distance from the target (seed 1296 is a clear example). A quick measurement on 120 hard episodes with the final v3 hard model shows how lopsided it is: successful episodes spend about 5 steps in contact with a wall on average (~1 % of their steps), failed ones about 470 of ~790. And nothing in the reward discourages it — only collisions with blood cells were penalized, never walls. **That's the problem v4 tried to solve.**
 
-`v4` adds the missing signal: a penalty (`-0.4`) on every step where the agent's move is blocked by a wall or forces it to slide along one. The value comes from that same measurement: the best progress reward on a free step is about `+0.1`, so hugging a wall never pays; a successful episode loses only about 2 points to it (against `+100` for reaching the goal), while an episode stuck against a wall loses about 180; and an untrained agent, which touches walls 13–17 % of the time, pays about 0.05–0.07 per step on average, which does not drown early learning. (A first version of v4 used `-0.2`; the evaluation of that run showed timeouts spent largely against walls on medium and hard seeds, and the penalty was raised to `-0.4`. `-1.0` was ruled out: it would cost ten times what a free step can earn and would dominate the signal at the start of training.) Since a new reward changes what every stage learns, the whole curriculum is retrained, starting back from the easy level so that wall avoidance is ingrained in the prior behavior that medium and hard build on. I also made the seed pools grow faster so they reach their full size sooner (v3's hard run alone lasted ~26 days); this change was later reverted and replaced by per-pool rates (see "What changed in v4" and "Final analysis"). If the diagnosis is right, the stuck-near-the-target failures should largely disappear and the success rate on hard should move well above v3's ~68 %. It didn't (see "Final analysis").
+`v4` adds the missing signal: a penalty (`-0.4`) on every step where the agent's move is blocked by a wall or forces it to slide along one. The value comes from that same measurement: the best progress reward on a free step is about `+0.1`, so hugging a wall never pays; a successful episode loses only about 2 points to it (against `+100` for reaching the goal), while an episode stuck against a wall loses about 180; and an untrained agent, which touches walls 13–17 % of the time, pays about 0.05–0.07 per step on average, which does not drown early learning. (A first version of v4 used `-0.2`; the evaluation of that run showed timeouts spent largely against walls on medium and hard seeds, and the penalty was raised to `-0.4`. `-1.0` was ruled out: it would cost ten times what a free step can earn and would dominate the signal at the start of training.) Since a new reward changes what every stage learns, the whole curriculum is retrained, starting back from the easy level so that wall avoidance is ingrained in the prior behavior that medium and hard build on. I also made the seed pools grow faster so they reach their full size sooner (v3's hard run alone lasted ~26 days); this change was later reverted and replaced by per-pool rates (see "What changed in v4" and "v4: the wall-touch penalty"). If the diagnosis is right, the stuck-near-the-target failures should largely disappear and the success rate on hard should move well above v3's ~68 %. It didn't (see "v4: the wall-touch penalty").
+
+### What changed in v3 (the models in `models/`)
+
+- **Switched the training algorithm from PPO to RecurrentPPO**: `"MultiInputPolicy"` → `"MultiInputLstmPolicy"` (via `sb3-contrib`), adding an LSTM to the policy and value networks so the agent can carry a hidden state across timesteps within an episode. This is the direct attempt at fixing the memorylessness problem described above (see Hausknecht & Stone, 2015, DRQN, in Methods and References).
+- **Widened the agent's perception**: the lidar now casts 16 rays instead of 8, with its range extended from 20 to 60 grid cells, so walls can be detected earlier and from more directions.
+- **Slowed the curriculum's seed-pool expansion** (700/1,500/3,000 → 1,500/4,000/10,000 episodes for easy/medium/hard) to keep each pool size stable for longer given the added recurrent state.
+- **Increased the medium-difficulty training budget** from 150M to 200M timesteps.
+- **Training still runs entirely on CPU** (see Training Infrastructure above) — the switch to RecurrentPPO didn't come with a move to GPU.
+- **Renamed saved model files** from `ppo_nanogoal_*` to `ppo_lstm_*` to make the architecture explicit and avoid ever loading a v2-era (non-recurrent) checkpoint into RecurrentPPO by mistake — the two architectures are not compatible, so `easy` had to be retrained from scratch under v3 before `medium`/`hard` can chain off it again.
+- **`eval.py`/`visual_eval.py` now manage the LSTM's hidden state explicitly**: reset at the start of every episode, carried across steps within it — required by `RecurrentPPO`, meaningless for plain `PPO`.
+- **Refactored `saving_plots.py`'s CLI**: replaced positional numeric arguments (`0`/`1`/`2` for difficulty, a raw `0`/`1` flag) with named `--model`/`--seed` options mirroring `eval.py`/`visual_eval.py`'s own convention, removing an entire class of hard-to-read, easy-to-mis-order invocations.
+- **Reworked the seed-coverage metrics**: `SeedCoverageCallback` no longer logs the raw `unique_seen` seed count (kept only the normalized `pct_unique_seen`), and now also logs a live per-category `success_rate` — the fraction of episodes on already-seen easy/medium/hard seeds that ended in success — giving more direct visibility into curriculum progress than seed coverage alone.
+- **Pinned `numpy` to `2.4.1` instead of `2.4.0`**: `2.4.0` was yanked from PyPI shortly after release over a backward-compatibility bug (a typo in `SeedlessSequence` breaking wheels built against `numpy < 2.4.0` via the `random` Cython API), which pip surfaces as an install-time warning. `2.4.1` is the immediate patch release that fixes exactly that bug and nothing else.
+- **Retuned `n_steps`/`batch_size`/`n_epochs` per curriculum stage** to address an LSTM hidden-state staleness issue found by inspecting `sb3-contrib`'s source (see "Final analysis of v3" below for the full mechanism): `batch_size` raised from 200 to 2,000 — roughly 2.5x the 800-step maximum episode length — so a whole episode fits inside a single minibatch far more often instead of getting sliced mid-sequence, and `n_epochs` brought down (10/15/20 → 8/8/10) to further limit how many gradient steps reuse a captured, increasingly-outdated hidden state before the next rollout refreshes it.
+- **Added an entropy bonus and tightened the trust region**: `ent_coef` raised from its 0.0 default to `0.01`, and `clip_range` lowered from 0.2 to `0.1`, after a longer easy training run showed entropy collapsing continuously from step 0 (nothing was opposing it) alongside a late-training blow-up in `policy_gradient_loss` and `value_loss` — a well-documented general PPO instability mode, independent of the LSTM-specific staleness issue above.
+- **Switched `learning_rate` from a flat per-stage value to a `LinearSchedule`** that decays over each stage's own training budget instead of staying constant for the full training steps of a stage — chosen over an unconditionally lower flat rate since the first several million steps of training were working fine at the original rate.
+- **Increased checkpoint retention**: `KeepLastTwoCheckpoints` renamed to `KeepLastNCheckpoints` with a configurable `keep_last_n` (now 10, up from a hardcoded 2), giving much more room to go back and recover a pre-regression checkpoint if a run degrades late, instead of being stuck with only the most recent two.
+- **Restructured the library code into a `nanogoal_rl` package**: `env.py`, `utils.py`, `perlin_noise.py`, `checkpoint_callback.py` and `seed_coverage_callback.py` moved into `nanogoal_rl/`, whose `__init__.py` exposes `NanoEnv` and registers the `Nano-v0` Gymnasium id under the new `nanogoal_rl.env:NanoEnv` entry point (the old `env:NanoEnv` string would have broken silently, since nothing calls `gym.make` day to day). The scripts at the repository root import from the package; all training, evaluation and plotting commands are unchanged. The package is also installable with `pip install -e .` (new `pyproject.toml`).
+
+### What changed in v4 (the code on this branch, the models in `models/v4/`)
+
+- **Added a wall-touch penalty**: the agent now receives `-0.4` on every step where its move overlaps a wall (blocked, or forced to slide along it). The value is the new `__penalty_wall_touch` attribute defined in `NanoEnv.__init__` next to the blood-cell penalties, and it is applied in `step()`; contact is reported by the JIT-compiled collision routine, whose resolved positions are unchanged.
+- **Seed pools now expand at their own rate**: each pool doubles every `NanoEnv.EXPAND_EVERY[category]` episodes of a worker: **easy 1,500, medium 4,000, hard 10,000**, whatever the stage being trained. Before, the rate depended on the *stage* and was shared by all the pools of that stage (in the hard stage, the easy and medium pools also doubled every 10,000 episodes in v3, and every 4,000 in the first v4 run, which was not meaningful: an easy pool has no reason to grow at the pace of the hard one). A first v4 run had sped everything up (1,000 / 2,000 / 4,000 by stage); the rates of the v3 pools are now back, applied per pool. Expansion rates are saved in the checkpoints, and `--resume` refuses a checkpoint whose pool sizes don't match the current rates (otherwise the pools would silently jump, possibly shrink). Note that the easy stage also goes back to 1,500 (it used 1,000 in the first v4 run) if it is trained again.
+- **Hard stage budget and learning rate matched to the pools' growth**: with a 10,000-episode rate, the hard pool only reaches its full size after ~75M timesteps (9 doublings; ~1,230 episodes per worker per million steps), against ~30M in the first v4 run. The hard budget goes from 100M to **150M** timesteps, leaving about as many steps on the full pool as the v3 run had (~75M). The learning rate goes `1e-5 → 7e-6` over these 150M instead of `1e-5 → 2e-6` over 100M: this is exactly the learning rate the v3 run saw over its first 150M steps (it was scheduled over 400M and stopped at 151M), so the rate no longer falls while the curriculum is still growing. Medium keeps its 60M budget and its `5e-5 → 1e-5` schedule: with the per-pool rates its pool is full after ~20M steps (medium stage).
+- **Each stage now counts its timesteps from 0**: medium and hard call `learn(..., reset_num_timesteps=True)` instead of continuing the counter of the checkpoint they load (12M for medium). TensorBoard curves, checkpoint names (`ppo_medium_<steps>_steps`) and the callbacks' 100k milestones are therefore relative to each stage's own budget, and the runs are written to `logs/easy_1`, `logs/medium_1` and `logs/hard_1`. The learning-rate schedules also run over their full range from the first update (before, medium's started at ~4e-5 instead of 5e-5, because SB3 computes the schedule's progress from the counter).
+- **Faster PPO updates (`nanogoal_rl/fast_lstm.py`)**: sb3-contrib runs the LSTM one timestep at a time in a Python loop whenever a minibatch contains an episode start, which was nearly always the case here, so the update took ~89% of a training cycle while the CPUs were mostly idle. The three training scripts now call `fast_lstm.apply()`, which replaces that loop by a single `nn.LSTM` call per sequence (the state reset is applied once at the start of the sequence, which is the only place a reset can occur in sb3-contrib's buffers). It computes the same function (outputs identical, gradients equal up to ~1e-6 float rounding), is not stored in the saved models (checkpoints load with or without it), and switches itself off with a warning if the installed sb3-contrib is not 2.7.x or its equivalence self-test fails. On a 2-vCPU machine this multiplies the training throughput by roughly 6. Runs are still bit-reproducible with respect to each other, but not bit-identical to runs made before this change.
+- **Resumable checkpoints**: a checkpoint is no longer just the policy but a folder holding `policy.zip` (a regular SB3 model) next to `resume_state.json` (curriculum, learning rate, target, ...) and `runtime_state.pkl` (episodes in progress, LSTM states, random generators), so a resumed run is bit-for-bit identical to an uninterrupted one. Every checkpoint is kept (`keep_all=True` in the training scripts), and a stopped or crashed training can be resumed from any of them with `--resume`, the learning rate simply carrying on along its schedule. `models/` still only holds policies. Details in "Checkpoints and resuming a training" below.
 
 ### Checkpoints and resuming a training
 
@@ -230,18 +261,35 @@ The run goes on from that checkpoint: same policy and optimizer, same timestep c
 
 **With the CI.** `train.flag` has three optional keys, `resume_easy=`, `resume_medium=` and `resume_hard=`; give one a checkpoint folder (together with the usual `train=true` and `train_<stage>=true`) and `train.sh` passes it to the stage's script. The keys are reset to empty with the other flags once the run is over.
 
-### What changed in v4
-
-- **Added a wall-touch penalty**: the agent now receives `-0.4` on every step where its move overlaps a wall (blocked, or forced to slide along it). The value is the new `__penalty_wall_touch` attribute defined in `NanoEnv.__init__` next to the blood-cell penalties, and it is applied in `step()`; contact is reported by the JIT-compiled collision routine, whose resolved positions are unchanged.
-- **Seed pools now expand at their own rate**: each pool doubles every `NanoEnv.EXPAND_EVERY[category]` episodes of a worker: **easy 1,500, medium 4,000, hard 10,000**, whatever the stage being trained. Before, the rate depended on the *stage* and was shared by all the pools of that stage (in the hard stage, the easy and medium pools also doubled every 10,000 episodes in v3, and every 4,000 in the first v4 run, which was not meaningful: an easy pool has no reason to grow at the pace of the hard one). A first v4 run had sped everything up (1,000 / 2,000 / 4,000 by stage); the rates of the v3 pools are now back, applied per pool. Expansion rates are saved in the checkpoints, and `--resume` refuses a checkpoint whose pool sizes don't match the current rates (otherwise the pools would silently jump, possibly shrink). Note that the easy stage also goes back to 1,500 (it used 1,000 in the first v4 run) if it is trained again.
-- **Hard stage budget and learning rate matched to the pools' growth**: with a 10,000-episode rate, the hard pool only reaches its full size after ~75M timesteps (9 doublings; ~1,230 episodes per worker per million steps), against ~30M in the first v4 run. The hard budget goes from 100M to **150M** timesteps, leaving about as many steps on the full pool as the v3 run had (~75M). The learning rate goes `1e-5 → 7e-6` over these 150M instead of `1e-5 → 2e-6` over 100M: this is exactly the learning rate the v3 run saw over its first 150M steps (it was scheduled over 400M and stopped at 151M), so the rate no longer falls while the curriculum is still growing. Medium keeps its 60M budget and its `5e-5 → 1e-5` schedule: with the per-pool rates its pool is full after ~20M steps (medium stage).
-- **Each stage now counts its timesteps from 0**: medium and hard call `learn(..., reset_num_timesteps=True)` instead of continuing the counter of the checkpoint they load (12M for medium). TensorBoard curves, checkpoint names (`ppo_medium_<steps>_steps`) and the callbacks' 100k milestones are therefore relative to each stage's own budget, and the runs are written to `logs/easy_1`, `logs/medium_1` and `logs/hard_1`. The learning-rate schedules also run over their full range from the first update (before, medium's started at ~4e-5 instead of 5e-5, because SB3 computes the schedule's progress from the counter).
-- **Faster PPO updates (`nanogoal_rl/fast_lstm.py`)**: sb3-contrib runs the LSTM one timestep at a time in a Python loop whenever a minibatch contains an episode start, which was nearly always the case here, so the update took ~89% of a training cycle while the CPUs were mostly idle. The three training scripts now call `fast_lstm.apply()`, which replaces that loop by a single `nn.LSTM` call per sequence (the state reset is applied once at the start of the sequence, which is the only place a reset can occur in sb3-contrib's buffers). It computes the same function (outputs identical, gradients equal up to ~1e-6 float rounding), is not stored in the saved models (checkpoints load with or without it), and switches itself off with a warning if the installed sb3-contrib is not 2.7.x or its equivalence self-test fails. On a 2-vCPU machine this multiplies the training throughput by roughly 6. Runs are still bit-reproducible with respect to each other, but not bit-identical to runs made before this change.
-- **Resumable checkpoints**: a checkpoint is no longer just the policy but a folder holding `policy.zip` (a regular SB3 model) next to `resume_state.json` (curriculum, learning rate, target, ...) and `runtime_state.pkl` (episodes in progress, LSTM states, random generators), so a resumed run is bit-for-bit identical to an uninterrupted one. Every checkpoint is kept (`keep_all=True` in the training scripts), and a stopped or crashed training can be resumed from any of them with `--resume`, the learning rate simply carrying on along its schedule. `models/` still only holds policies. Details in "Checkpoints and resuming a training" below.
-
 ## Training Hyperparameters
 
-The table below reflects the `RecurrentPPO` configuration set in `train_easy.py`, `train_medium.py` and `train_hard.py`. Medium and hard each `.load()` the previous stage's checkpoint (`ppo_lstm_easy` → `ppo_lstm_medium` → `ppo_lstm_hard`), so the LSTM-related settings are only actually chosen once, at the easy stage, and simply carried forward through both later stages via the loaded checkpoint.
+Both curricula use the same `RecurrentPPO` configuration, set in `train_easy.py`, `train_medium.py` and `train_hard.py`. Medium and hard each `.load()` the previous stage's checkpoint (`ppo_lstm_easy` → `ppo_lstm_medium` → `ppo_lstm_hard`), so the LSTM-related settings are only actually chosen once, at the easy stage, and simply carried forward through both later stages via the loaded checkpoint. They differ in the budgets and the learning-rate schedules, given below.
+
+### v3 (the models in `models/`)
+
+| Hyperparameter | Easy | Medium | Hard |
+|---|---|---|---|
+| Policy | `MultiInputLstmPolicy` | `MultiInputLstmPolicy` (loaded from `ppo_lstm_easy`) | `MultiInputLstmPolicy` (loaded from `ppo_lstm_medium`) |
+| `n_steps` | `8_000 // n_envs` | `12_000 // n_envs` | `16_000 // n_envs` |
+| `batch_size` | 2,000 | 2,000 | 2,000 |
+| `n_epochs` | 8 | 8 | 10 |
+| `learning_rate` | `LinearSchedule(3e-4 → 5e-5)` | `LinearSchedule(5e-5 → 1e-5)` | `LinearSchedule(1e-5 → 2e-6)` |
+| `ent_coef` | 0.01 | 0.01 (inherited) | 0.01 (inherited) |
+| `clip_range` | 0.1 | 0.1 (inherited) | 0.1 (inherited) |
+| `total_timesteps` | 12,000,000 | 200,000,000 planned, stopped at ~29,000,000 | 400,000,000 planned, stopped at ~151,300,000 |
+| `device` | `cpu` | `cpu` | `cpu` |
+| `lstm_hidden_size` | 256 (default) | 256 (inherited) | 256 (inherited) |
+| `n_lstm_layers` | 1 (default) | 1 (inherited) | 1 (inherited) |
+| `shared_lstm` | `False` (default) | `False` (inherited) | `False` (inherited) |
+| `enable_critic_lstm` | `True` (default) | `True` (inherited) | `True` (inherited) |
+| `gamma` | 0.99 (default) | 0.99 (inherited) | 0.99 (inherited) |
+| `gae_lambda` | 0.95 (default) | 0.95 (inherited) | 0.95 (inherited) |
+| `vf_coef` | 0.5 (default) | 0.5 (inherited) | 0.5 (inherited) |
+| `max_grad_norm` | 0.5 (default) | 0.5 (inherited) | 0.5 (inherited) |
+
+The medium and hard runs were stopped before their planned budget (see their sections below), so their learning rates only went part of the way down their schedules: the hard one ended at about `7e-6`. The seed pools of v3 grew at a rate that depended on the stage (every 1,500 / 4,000 / 10,000 episodes of a worker for the easy / medium / hard stages, shared by all the pools of the stage).
+
+### v4 (the models in `models/v4/`)
 
 | Hyperparameter | Easy | Medium | Hard |
 |---|---|---|---|
@@ -263,17 +311,29 @@ The table below reflects the `RecurrentPPO` configuration set in `train_easy.py`
 | `vf_coef` | 0.5 (default) | 0.5 (inherited) | 0.5 (inherited) |
 | `max_grad_norm` | 0.5 (default) | 0.5 (inherited) | 0.5 (inherited) |
 
-The results shown below were made with these settings. A first v4 hard run used other ones (100,000,000 timesteps, `1e-5 → 2e-6`; pools expanding every 1,000 / 2,000 / 4,000 episodes by stage); its results are compared with the second run in "Final analysis".
+A first v4 hard run used other ones (100,000,000 timesteps, `1e-5 → 2e-6`; pools expanding every 1,000 / 2,000 / 4,000 episodes by stage); its results are compared with the second run in "v4: the wall-touch penalty".
 
 ## The results of the training (see `eval.py` for the evaluation code)
 
-Let's see the results of the different trainings after the last changes.
+These are the results of **v3**, the models in `models/`. Each model is evaluated on 500 held-out seeds of each difficulty (deterministic policy, same seeds for every model); the plots below are produced by `saving_plots.py` from the CSV files in `results/`. The v4 models, tested the same way, are summarized next to them and discussed in "v4: the wall-touch penalty".
 
-### Easy mode training
+**Success rate on 500 held-out test seeds** (rows: the model, columns: the difficulty of the test seeds)
 
-For the easy mode, the model was trained for **12,000,000 timesteps** (~17hours). The model still performs well on easy level seeds. The training is normal and the visual behavior is consistent. So adding the new component to the reward didn't worsen things. That's reassuring.
+| Model | Easy seeds | Medium seeds | Hard seeds |
+|---|---|---|---|
+| Easy, **v3** | **99.2 %** | 62.4 % | 18.8 % |
+| Medium, **v3** | 99.0 % | 85.6 % | 50.0 % |
+| Hard, **v3** | **99.8 %** | **96.2 %** | **67.8 %** |
+| *Easy, v4* | *98.0 %* | *62.2 %* | *16.0 %* |
+| *Medium, v4* | *99.2 %* | *91.8 %* | *58.6 %* |
+| *Hard, v4 (final run)* | *99.6 %* | *95.8 %* | *67.6 %* |
 
-Also the number of timesteps assigned is still sufficient for the model to settle by the end of its training. We can see the entropy_loss (= -entropy) starts increasing at the end, which means there is less uncertainty in the action it chooses.
+The hard model of v3 is the best model on the medium and hard seeds, and ties with the others on the easy ones. Differences of a couple of points between v3 and v4 are within the noise of a single run evaluated on 500 seeds (about ±4 points on the hard seeds).
+
+### Easy mode training (v3)
+For the easy mode, the model was trained for **~12,000,000 timesteps** (~2.2 days). I preempted the training because all the seeds were covered and the performance was already satisfying. As expected, the training time increased due to the hidden states also being updated. The reassuring part is that the performance of the model is as good it was previously with PPO. Visually, its behavior is also consistent. 
+
+What we can also notice that with the presence of the entropy bonus, the entropy_loss (= -entropy) decreases progressively and finally stabilizes showing that the model has stopped its random exploration by the end of the training.
 
 <table align="center">
   <tr>
@@ -285,7 +345,7 @@ Also the number of timesteps assigned is still sufficient for the model to settl
   <tr><td></td></tr>
   <tr>
     <td align="center">
-      <img src="public/easy/pool_increase_easy.png" width="800" alt="pool increase"><br>
+      <img src="public/easy/pool_increase.png" width="800" alt="pool increase"><br>
       <u><em>The easy level seeds pool's size evolution during training (displayed in %)</em></u>
     </td>
   </tr>
@@ -359,7 +419,7 @@ I also evaluate this model on 500 easy level seeds for a more rigorous view on i
 </table>
 
 
-Tested on the medium and hard level seeds, the performance of the easy level model stays the same as in the previous version. Meaning there is still room for improvement with the next parts of the curriculum :
+I also tested on medium and hard level seeds to make sure the presence of memory doesn't remove the challenge that those constitute. The challenge remains:
 
 **Test of the model trained for easy mode on medium mode worlds**
 
@@ -420,9 +480,9 @@ Tested on the medium and hard level seeds, the performance of the easy level mod
 <br />
 <br />
 
-### Medium mode training
+### Medium mode training (v3)
 
-The medium level training lasted **~4.3 days for 60,000,000 timesteps**. The training was also a success. Given much more time, the model is able to achieve over 90% success rate and display good behavior. The training metrics are presented below : 
+Next, I trained the model on medium level seeds, starting from the easy level model as a baseline. Medium worlds require the agent to navigate around 1 to 2 significant obstacles — it must learn when to turn and how to recover its heading after a detour. I originally planned to train it for another **200,000,000 timesteps**, but after **29,000,000 timesteps** (~3.8 days) the agent had already achieved a hight success rate and had seen all the seeds in the pool. So I stopped the training. Here are the training metrics.
 
 <table align="center">
   <tr>
@@ -512,7 +572,7 @@ And here are the evaluation results :
 </table>
 
 
-I also tested **Middle schooler Billy :)** on easy and hard tests sets too. On difficult level worlds we can see a clear improvement, going from 16% (our easy level prior) to 59%. Now it's time to test and see if the new reward component can really help bridge the gap to the perfect success in hard level modes.
+I also tested **Middle schooler Billy :)** on easy and hard tests sets too. We can clearly see more precision on the easy mode and even a somewhat satisfying performance on hard levels. But it still needs some improvements for the hard level. And that's what we are doing next.
 
 **Test of the model trained for medium mode on easy mode worlds**
 
@@ -573,11 +633,9 @@ I also tested **Middle schooler Billy :)** on easy and hard tests sets too. On d
 <br />
 <br />
 
-### Hard mode training
+### Hard mode training (v3)
 
-Now the last step of training. Like already said in previous versions, the difficulty of hard level seeds is that they require the agent to be able to "give up" on the reward signal momentarily and go around large walls to finally be able to attain its goal. `PPO` wasn't able to do that. And we are now trying to see if `RecurrentPPO` can help. 
-
-I trained the agent for **150,000,000 timesteps**. The agent reached about the same performance as the previous version (67.6 % on hard seeds against 67.8 %, see "Final analysis"). 
+At last, I launched the hard level training. Like already said in previous versions, the difficulty of hard level seeds is that they require the agent to be able to "give up" on the reward signal momentarily and go around large walls to finally be able to attain its goal. `PPO` wasn't able to do that. And we are now trying to see if `RecurrentPPO` can help. I planned to add **400,000,000 timesteps**. But I had to stop after **151,300,000 timesteps** (lasted ~26 days on my virtual machine). I stopped because even though there was clear learning happening, there wasn't any significant increase on the success rate for hard level seeds at some point. But I discuss below in the "Final analysis of v3" section things that I noticed we can improve to have an even better performance. For now here are the training results : 
 
 <table align="center">
   <tr>
@@ -671,7 +729,7 @@ And here are the evaluation results :
 </table>
 
 
-Now on easy and medium levels :
+We can see a clear imporvement in the performance over hard level seeds. No more out of bounds and mostly timeouts. I also tested **High schooler Billy** on easy and medium level seeds. And not only did he keep his good behaviors, he also improved significantly over the two, securing 95+ % success rate on the two levels :
 
 **Test of the model trained for hard mode on easy mode worlds**
 
@@ -729,11 +787,90 @@ Now on easy and medium levels :
   </tr>
 </table>
 
-
 <br />
 <br />
 
-## Final analysis
+## Final analysis of v3
+
+The results above look solid on paper, but letting the easy run continue past the checkpoint reported in "Easy mode training" surfaced a pattern worth documenting in detail, since it directly shaped the retuned hyperparameters listed in "Training Hyperparameters" and in "What changed in v3" above.
+
+On that longer run, `rollout/success_rate` climbs steadily to ~0.95-0.97 by around step 9-10M, then **declines** over the following steps, ending noticeably lower. That decline isn't just noise: `train/policy_gradient_loss` grows roughly 20x over the same window, and `train/value_loss` bottoms out around the same point before rising again. If the very last checkpoint of a long run is promoted as the final model without checking for this, it can end up meaningfully worse than an earlier one — the same lesson v2 already learned the hard way on hard difficulty (see "More on the training process" above), now showing up on easy too, at a much shorter timescale. This is why checkpoint retention was increased from 2 to 10 (see "What changed in v3").
+
+Two distinct, compounding mechanisms might explain the decline:
+
+**1. LSTM hidden-state staleness.** `RecurrentPPO` captures the LSTM's hidden state once per minibatch, at rollout-collection time, with the weights as they were at that moment — then reuses that exact captured state as the BPTT starting point across every PPO epoch on that minibatch, even as the weights keep changing epoch to epoch. Episodes here run up to 800 steps (`min(3 + 2*distance, 40s) / 0.05s`), and the batch size used to be only 200 — far smaller than that — so a long episode would almost always get sliced across multiple minibatches. At every one of those artificial cuts, a stale hidden state (produced by older weights) gets forced back in as the "starting point" mid-episode, computed onward with already-updated weights. `n_steps`, `batch_size` and `n_epochs` were retuned specifically to address this: `batch_size` was raised to 2,000 — roughly 2.5x the 800-step maximum episode length — so a whole episode now fits inside a single minibatch far more often, and `n_epochs` was brought down (10/15/20 → 8/8/10) to further reduce how many gradient steps get taken on a rollout before its hidden states are refreshed by the next collection pass.
+
+**2. Entropy collapse.** With `ent_coef=0.0` (the untouched default before this fix), nothing opposed the policy's action distribution becoming steadily more deterministic (lower standard deviation) as training progressed. `train/entropy_loss` — which SB3 logs as *negative* entropy, not entropy itself — rose steadily from about -2.8 to +3.7 over the run, meaning the actual entropy fell continuously from the very first step and never plateaued. A near-deterministic Gaussian policy makes PPO's probability ratios hypersensitive to small weight updates: a small shift in the mean action can swing the log-probability sharply when the standard deviation is already tiny. Combined to the now added LSTM architecture than not only updates the actions but also the hidden states, it could be a problem. `ent_coef=0.01` and a tighter `clip_range` (0.2 → 0.1) were added to counter this, along with switching `learning_rate` from a flat value to a `LinearSchedule` that decays over each stage's own training budget — the first several million steps of the run were working fine at the original flat rate, so the fix only tapers the rate down over time rather than starting low and slowing down learning that wasn't broken.
+
+After re-running the easy level training with these hyperparameters changes, the issue was fixed. 
+
+I then went on to train on medium level seeds. Like mentionned earlier, I had planned a **200,000,000 timesteps** budget (what `PPO` needed to perform well). But to my surprise, after only **29,000,000 timesteps** (merely 10 % of the initially assigned budget), I noticed the agent already had a high success rate on the episodes. As the medium seeds pool was already completely covered, I decided to stop the training. I find it amazing ! "Just" adding the capacity to memorize past episodes and also extending the lidar's reach allowed the model to learn useful behavior in a really short time (compared to what could have been). 
+
+Things became even more interesting when I visualized its performance on hard level seeds. Those seeds need it to make turns around large walls, often **requiring it to turn its back on the learning signal for a non-negligeable amount of time**. And, where `PPO` agents and the `RecurrentPPO` easy level agent could only **charge headfirst into the crevice and stay stucked**, the new trained model **is able to turns its back on the signal for a good amount of time before being pulled back in**. And even after it starts being pulled back toward the signal, we can notice some kind of **"hesitation"** in its way of acting. 
+
+That's really encouraging. And so my hope was that given more time to experiment with hard level worlds, the model will be able to break its limitations. So I lauched the hard level training to see if the `RecurrentPPO` configuration really helps the agent overcome what `PPO` alone couldn't.
+
+And it really made an improvement. The agent is now able to realize huge turns around walls without getting stuck because of the local reward signal.
+
+<table align="center">
+  <tr>
+    <td align="center">
+      <img src="public/hard/real_improv_hard_1.gif" alt="Demo">
+      <br>
+      <em>Seed 333</em>
+    </td>
+    <td align="center">
+      <img src="public/hard/real_improv_hard_2.gif" alt="Demo">
+      <br>
+      <em>Seed 777</em>
+    </td>
+  </tr>
+</table>
+
+This shows that adding a memory dimension to the observation is enough to allow the agent to escape the loacl raward trap. That's fascinating in itself. 
+
+But then why doesn't he succeed everytime ? Is there still something more to improve regarding the algorithm itself ? I don't think so. What I notice while visually looking at the way the agent acts is that it stays too close to walls. While it isn't fatal in itself it can be dangerous because some walls' shape can cause the agent to get stuck. It's probably the cause of the agent's failures. And it is observable in the fact that all the evaluation failures are timeouts. We can also see that visually on the seed 1296, where our agent displays a great performance to go around a really long wall but still gets stucks uselessly not far from the target : 
+
+<table align="center">
+  <tr>
+    <td align="center">
+      <img src="public/hard/demo_hard_hard.gif" alt="Demo">
+      <br>
+      <em>Seed 1296</em>
+    </td>
+  </tr>
+</table>
+
+This problem seems like a small one that can be easily solved by adding a penalty each time a wall is touched. That's what v4 tested, starting back from the easy level training to ingrain it properly in the agent's prior behavior (see "v4: the wall-touch penalty").
+
+## v4: the wall-touch penalty
+
+v4 retrained the whole curriculum with one new reward term, a penalty of `-0.4` on every step where the agent touches a wall (see "More on the training process" and "What changed in v4"). It did not improve on v3, so `main` keeps the v3 results; the v4 runs are documented here and their artifacts kept in the `v4/` subfolders.
+
+| Stage (v4) | Budget | Duration | Success on its own test seeds |
+|---|---|---|---|
+| Easy | 12,000,000 timesteps | ~17 hours | 98.0 % (v3: 99.2 %) |
+| Medium | 60,000,000 timesteps | ~4.3 days | 91.8 % (v3: 85.6 %) |
+| Hard | 150,000,000 timesteps | | 67.6 % (v3: 67.8 %) |
+
+(Those are the figures of the second v4 run, the one kept in `models/v4/`; the first run is discussed in the analysis.)
+
+Where to find them: models in `models/v4/`, evaluation CSV files in `results/v4/<model>/`, plots in `plots/v4/<model>/` (return distributions, success, distance and regret plots, on every test set), training curves and GIFs in `public/v4/<model>/`, episode GIFs in `videos/v4/` and TensorBoard logs in `logs/v4/`.
+
+<table align="center">
+  <tr>
+    <td align="center">
+      <img src="public/v4/hard/success_rate.png" width="600" alt="success rate during v4 hard learning"><br>
+      <u><em>v4, hard stage: evolution of success rate during learning episodes</em></u>
+    </td>
+    <td align="center">
+      <img src="plots/v4/hard/success-episode-hard.png" width="600" alt="v4 hard model on hard test seeds"><br>
+      <u><em>v4, hard model: success rate on the hard test seeds</em></u>
+    </td>
+  </tr>
+</table>
+
+### Analysis
 
 v4 tests one idea: a penalty (`-0.4`) on every step where the agent touches a wall should remove the failures where it ends up stuck against one, and so raise the success rate on hard seeds. I ran the full curriculum twice with it. The two runs only differ by the pool expansion rates, the hard budget and the learning rate schedule (first run: 1,000 / 2,000 / 4,000 episodes between two expansions by stage, 100M hard timesteps, `1e-5 → 2e-6`; second run: per-pool rates, 150M hard timesteps, `1e-5 → 7e-6`, see "What changed in v4"). Both are compared with the v3 run (no penalty) on the same 500 held-out seeds of each level :
 
@@ -756,12 +893,12 @@ v4 tests one idea: a penalty (`-0.4`) on every step where the agent touches a wa
 <table align="center">
   <tr>
     <td align="center">
-      <img src="public/hard/demo_hard_hard_v3.gif" alt="Demo">
+      <img src="public/hard/demo_hard_hard.gif" alt="Demo">
       <br>
       <em>v3, hard seed 1296</em>
     </td>
     <td align="center">
-      <img src="public/hard/demo_hard_hard.gif" alt="Demo">
+      <img src="public/v4/hard/demo_hard_hard.gif" alt="Demo">
       <br>
       <em>v4, hard seed 1296</em>
     </td>
@@ -773,12 +910,12 @@ On the medium seed 6568, v3 goes straight through the narrow neck to the goal (2
 <table align="center">
   <tr>
     <td align="center">
-      <img src="public/hard/demo_hard_medium_v3.gif" alt="Demo">
+      <img src="public/hard/demo_hard_medium.gif" alt="Demo">
       <br>
       <em>v3, medium seed 6568</em>
     </td>
     <td align="center">
-      <img src="public/hard/demo_hard_medium.gif" alt="Demo">
+      <img src="public/v4/hard/demo_hard_medium.gif" alt="Demo">
       <br>
       <em>v4, medium seed 6568</em>
     </td>
@@ -788,6 +925,29 @@ On the medium seed 6568, v3 goes straight through the narrow neck to the goal (2
 These are two single episodes, they illustrate a behavior but are not statistics : over the 500 test episodes, the successful episodes of v4 (run 2) are about as long as the ones of v3 (median ratio of 1.02 on both medium and hard seeds, and only 1.3 % of the medium episodes more than 1.5× longer).
 
 **Conclusion.** The wall penalty removes the wall-hugging, but not the failures : there is no measurable gain over v3 in two full runs, and the agent looks more hesitant in some individual episodes. I consider this direction closed. The wall penalty is not what limits the agent on hard seeds, and the 106 seeds that every run fails are the ones requiring a long detour.
+
+## After v4: where v3 fails and what was tried next
+
+These are exploratory experiments run outside the repository (their scripts and results are not committed here), with a single run each: read them as indications, not conclusions.
+
+**Where the v3 hard model fails.** I replayed the 161 failed hard test episodes of v3. Most of them (84 %) head straight to the goal and stop at the first wall, with a median progress of 3 % along the shortest path; only 26 got at least halfway. The agent ends in one of two fixed points, both at full speed (about 6): pushing at full throttle against a wall, or turning in tight circles. So seed 1296 (a long detour done well, then a stall near the target), used as the example above, is not the typical failure: the typical one happens early, at the first wall between the agent and the goal.
+
+**A better difficulty measure.** The *detour ratio* of a seed (the length of its shortest path over the navigable cells divided by the straight distance to the goal) predicts whether v3 fails much better than the angular-deviation classes used since v2 (AUC 0.95 against 0.84). A curriculum ordered by it is planned for the next full training run.
+
+**Short fine-tunings from v3.** To find a fix for the hardest seeds before launching a new full run, v3's hard model was fine-tuned for 1M steps with one change at a time, and evaluated on the same 500 hard test seeds as above. The control is the same fine-tuning without any change.
+
+| Change | Success on hard test seeds |
+|---|---|
+| none (v3 model) | 67.8 % |
+| control: same 1M-step fine-tuning, no change | 68.8 % |
+| episodic novelty bonus (+β per new 4×4 block of the map) | no measurable effect |
+| bounded reverse (speed in [-1.5, 6], small cost; the agent never uses it: 0 % of the steps) | 70.2 % |
+| speed set to 0 on any wall contact | 67.8 % |
+| longer discount horizon (γ 0.99 → 0.997, λ 0.95 → 0.97) | 70.4 % |
+| 70 % of the episodes on high-detour seeds, 30 % on the other hard seeds | 70.6 % |
+| 100 % of the episodes on high-detour seeds | 69.0 % |
+
+None clearly beats the control: the differences are within the run-to-run variation. Training on high-detour seeds for 10M steps did not either (68.2 % on the hard test seeds against 70.4 % for a control of the same length; 32.7 % against 34.7 % on the 248 high-detour seeds of the test set). Continuing to train v3 does help a little on those seeds (26.6 % for v3, 32.7 % after 6M more steps, 34.7 % after 10M), with diminishing returns. What these tests rule out is a limit coming from the dynamics (reverse, speed on contact), from the discount horizon, or from the seeds seen during a short fine-tuning; they don't say what would change the agent's behavior on those seeds, which is the question of the next version.
 
 ## Project structure
 
@@ -809,6 +969,10 @@ eval.py, visual_eval.py, plots.py, saving_plots.py  # evaluation and plotting
 classify_seeds.py, precompute_cache.py, sanity_check_seeds.py  # seed classification and topology cache
 
 seeds.json, assets/                  # data files, read from the working directory
+
+models/                              # v3 policies (the best so far); models/v4/ holds the v4 ones
+results/ plots/ public/ videos/      # v3 evaluation CSVs, plots, README images/GIFs, episode GIFs; the v4 ones are in v4/ subfolders
+logs/v3/, logs/v4/                   # TensorBoard logs of the two curricula
 ```
 
 The scripts at the root import the library with e.g. `from nanogoal_rl import env` or `from nanogoal_rl.utils import main_related_component`. `import nanogoal_rl` is deliberately light (it does not pull in `torch`/Stable-Baselines3); the two callbacks are imported explicitly from their own modules.
@@ -856,6 +1020,8 @@ python train_medium.py  --init-from <policy .zip | checkpoint folder>   # medium
 
 <br />
 
+The TensorBoard logs of the v3 runs are in `logs/v3/` (`easy_1`, `medium_0`, `hard_0`) and those of the v4 runs in `logs/v4/` (`easy_1`, `medium_1`, `hard_1`); a new training writes to `logs/<stage>_<n>`.
+
 Vizualize the learning statistics for easy mode:
 
 ```bash
@@ -885,7 +1051,7 @@ where :
 - `--seed` : difficulty of the world seeds to test on (`mix` combines all three categories)
 - `--policy` (optional) : evaluate another policy than `models/ppo_lstm_<model>.zip`: a policy `.zip` or a checkpoint folder. Its results then go to `results/<model>__<policy name>/`, so the model's own results are never overwritten (plot them with `saving_plots.py --csv ... --output-folder ...`).
 
-The results will appear as CSV files in the results folder. Besides the usual per-episode columns (return, length, success, distances...), the CSV has a `wall_touch_steps` column: the number of steps of the episode where the agent's move was blocked by or slid along a wall. A short summary (mean wall-contact steps for successful vs failed episodes) is also printed at the end of the run.
+The results will appear as CSV files in the results folder. Re-running `eval.py` for a model overwrites the v3 files of `results/<model>/`: to evaluate another policy (for example `models/v4/ppo_lstm_hard.zip`), use `--policy`. Besides the usual per-episode columns (return, length, success, distances...), the CSV has a `wall_touch_steps` column: the number of steps of the episode where the agent's move was blocked by or slid along a wall. A short summary (mean wall-contact steps for successful vs failed episodes) is also printed at the end of the run.
 
 Vizualize trajectories concerning the performances for the 500 test episodes:
 ```bash
@@ -927,6 +1093,7 @@ SDL_VIDEODRIVER=dummy python visual_eval.py --model easy --seed_value 3271
 
 ## Future work
 
+- **Next version (v5)**: Brownian noise on the agent (translational and rotational diffusion, with the heading either observed or only dead-reckoned from the agent's own turn commands), to study how the policy degrades and whether physical noise helps it leave the stuck states; classical control baselines (go straight to the goal, potential field, Bug2, run-and-tumble, an A*-based planner) evaluated on the same test seeds; the curriculum ordered by detour ratio.
 - Add more real-world constraints on the agent. For example represnting the time limit not as a number of steps but as fuel being burned depending on the velocity and orientation variations
 - More realistic and complex environments: cell-cell collision management, real CFD(computational fluids dynamics), etc.
 - Be more strict on the goal achievement. For example, instead of just trying to attain the target, try to have a low velocity at arrival and a certain orientation
