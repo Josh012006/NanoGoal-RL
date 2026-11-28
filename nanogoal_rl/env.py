@@ -146,7 +146,11 @@ class NanoEnv(gym.Env):
         max_red: int = 8, 
         max_white: int = 4,
         worker_seed_offset: int = 0,
-        curriculum_state: Optional[dict] = None
+        curriculum_state: Optional[dict] = None,
+        D_trans: float = 0.0,
+        D_rot: float = 0.0,
+        heading_obs: Literal["true", "dead_reckoning"] = "true",
+        noise_seed: Optional[int] = None,
     ):
         """Initialize the NanoEnv environment.
         Args:
@@ -169,6 +173,23 @@ class NanoEnv(gym.Env):
                 the sampling stream, the seed-visit counts and the per-category
                 success statistics. None (default) starts the curriculum from
                 scratch. See `set_curriculum_state()`.
+            D_trans: Translational (Brownian) diffusion coefficient of the agent, in
+                cells^2 / s. Each step adds a displacement N(0, 2 D_trans dt) per axis
+                BEFORE the wall collision is resolved. 0 (default) = no noise.
+            D_rot: Rotational diffusion coefficient, in rad^2 / s. Each step the TRUE
+                heading receives a kick N(0, 2 D_rot dt) after the commanded turn and before
+                the move. 0 (default) = no noise. The persistence length of the swimmer is
+                about max_v / D_rot.
+            heading_obs: what the observation reports as the agent's heading (the `mvt`
+                entry). "true": the real heading, so the rotational noise is observed.
+                "dead_reckoning": the integral of the agent's own commanded turns, started
+                at the true initial heading, so the noise is NOT observed and the heading
+                estimate drifts away from the real one (the lidar and the motion still
+                follow the real heading). Identical when D_rot == 0.
+            noise_seed: seed of the noise generator. The noise has its own generator,
+                separate from the world's one, so that reset(seed) always rebuilds the same
+                world, start and goal whatever the noise. It can be re-seeded at each
+                episode with reset(options={"noise_seed": k}). None = unseeded.
         """
 
         # Introducing difficulty levels for the learning curriculum
@@ -307,6 +328,17 @@ class NanoEnv(gym.Env):
         self._velocity = 0.0
         self._orientation = 0.0
 
+        # Brownian noise (all off by default: the environment is then the original, noise-free one)
+        if D_trans < 0 or D_rot < 0:
+            raise ValueError("D_trans and D_rot must be >= 0.")
+        if heading_obs not in ("true", "dead_reckoning"):
+            raise ValueError("heading_obs must be 'true' or 'dead_reckoning'.")
+        self._D_trans = float(D_trans)
+        self._D_rot = float(D_rot)
+        self._heading_obs = heading_obs
+        self._noise_rng = np.random.default_rng(noise_seed)
+        self._heading_est = 0.0   # dead-reckoned heading (integral of the commanded turns)
+
         # Prepare the reward for improvement in distance
         self._best_dist = np.inf
         self._is_success = False
@@ -417,12 +449,15 @@ class NanoEnv(gym.Env):
             x = np.clip(x, 0.0, self._size - 1)
             return 2.0 * (x / (self._size - 1)) - 1.0
 
+        # The heading the agent is told: the real one, or (dead_reckoning) its own integrated commands
+        heading = self._orientation if self._heading_obs == "true" else self._heading_est
+
         return {
             "agent" : normalize(self._agent_location),
             "mvt" : np.array([
                     self._velocity / self._max_v, 
-                    np.sin(self._orientation), 
-                    -np.cos(self._orientation)
+                    np.sin(heading), 
+                    -np.cos(heading)
                 ], 
                 dtype=np.float32
             ),
@@ -444,7 +479,10 @@ class NanoEnv(gym.Env):
             "distance": distance,
             "is_success": self._is_success,
             "best_dist": self._best_dist,
-            "wall_touch_steps": self._wall_touch_steps
+            "wall_touch_steps": self._wall_touch_steps,
+            # real heading minus the heading reported in the observation (0 unless heading_obs="dead_reckoning" and D_rot > 0)
+            "heading_error": float((self._orientation - self._heading_est + np.pi) % (2 * np.pi) - np.pi)
+                             if self._heading_obs == "dead_reckoning" else 0.0
         }
 
 
@@ -732,6 +770,8 @@ class NanoEnv(gym.Env):
             raise RuntimeError("No episode in progress (reset() has not been called).")
         state = {name: copy.deepcopy(getattr(self, name)) for name in self._EPISODE_FIELDS}
         state["np_random_state"] = copy.deepcopy(self.np_random.bit_generator.state)
+        state["heading_est"] = float(self._heading_est)
+        state["noise_rng_state"] = copy.deepcopy(self._noise_rng.bit_generator.state)
         return state
 
     def set_episode_state(self, state):
@@ -747,6 +787,10 @@ class NanoEnv(gym.Env):
         for name in self._EPISODE_FIELDS:
             setattr(self, name, copy.deepcopy(state[name]))
         self.np_random.bit_generator.state = copy.deepcopy(state["np_random_state"])
+        # Fields added with the Brownian noise: states saved before it simply lack them
+        self._heading_est = float(state.get("heading_est", self._orientation))
+        if "noise_rng_state" in state:
+            self._noise_rng.bit_generator.state = copy.deepcopy(state["noise_rng_state"])
         return self._get_obs()
 
     def get_training_pool_sizes(self):
@@ -800,6 +844,10 @@ class NanoEnv(gym.Env):
         Returns:
             tuple: (observation, info) for the initial state
         """
+
+        # The noise generator is separate from the world's one (see __init__)
+        if options is not None and options.get("noise_seed") is not None:
+            self._noise_rng = np.random.default_rng(int(options["noise_seed"]))
 
         # Seed the random number generator
         used_seed = seed if self.difficulty == None and seed != None else self._get_seed()
@@ -876,6 +924,7 @@ class NanoEnv(gym.Env):
         self._velocity = 0.0
         delta = self._target_location - self._agent_location
         self._orientation = float(np.arctan2(delta[1], -delta[0]))
+        self._heading_est = self._orientation
 
         # Set the time limit 
         self.__timelimit = min(3 + 2 * self.__initial_distance, 40)
@@ -970,6 +1019,15 @@ class NanoEnv(gym.Env):
         theta_old        = self._orientation
         self._velocity   = np.clip(self._velocity + delta_v, 0.0, self._max_v)
         self._orientation = wrap(self._orientation + delta_theta)
+        theta_cmd         = self._orientation        # heading after the commanded turn, before any noise
+        self._heading_est = wrap(self._heading_est + delta_theta)
+
+        # Rotational Brownian kick on the TRUE heading (drawn first, so that the noise stream
+        # does not depend on heading_obs: both variants see the very same noise realisation)
+        if self._D_rot > 0.0:
+            self._orientation = wrap(
+                self._orientation + math.sqrt(2.0 * self._D_rot * self.__timestep) * self._noise_rng.standard_normal()
+            )
 
 
         # ── 2. MOVEMENT ───────────────────────────────────────────────────────────
@@ -983,6 +1041,11 @@ class NanoEnv(gym.Env):
         )
         old_agent_location = self._agent_location.copy()
         new_agent_location = self._agent_location + (v_agent + 0.5 * self.__v_blood) * self.__timestep
+        if self._D_trans > 0.0:
+            # Translational Brownian displacement, added BEFORE the wall resolution
+            new_agent_location = new_agent_location + (
+                math.sqrt(2.0 * self._D_trans * self.__timestep) * self._noise_rng.standard_normal(2)
+            ).astype(np.float32)
         self._agent_location, touched_wall = self._resolve_wall_collision(
             self._agent_location, new_agent_location, self._agent_radius
         )
@@ -1003,7 +1066,7 @@ class NanoEnv(gym.Env):
         # 3a. Control-effort penalty — discourage erratic velocity and orientation changes
         alpha_v     = 0.006
         beta_theta  = 0.001
-        dtheta      = wrap(self._orientation - theta_old)
+        dtheta      = wrap(theta_cmd - theta_old)       # the commanded turn (the noise is not an effort)
         reward += -alpha_v    * (action[0] ** 2)
         reward += -beta_theta * (dtheta    ** 2)
 
