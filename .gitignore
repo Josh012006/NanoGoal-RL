@@ -10,3 +10,4 @@ logs/train.pid
 logs/wandb/
 *.egg-info/
 build/
+thinking_process.txt
